@@ -2,9 +2,11 @@
  * Budget display: the user's weekly spend against the user's budget, as the Artefact AI
  * portal shows it ("$241.95 of $250.01", reset every Monday).
  *
- * - budget: `GET <root>/user/info` (`spend` and `max_budget`, all the user's personal keys
- *   together). Polled at session start and after each agent run. Some proxies restrict keys
- *   to a few routes (403): the route is then not asked again until `/litellm-budget`.
+ * - budget: `GET <root>/v2/user/info` (falling back to `/user/info` on 404 for older proxies),
+ *   reading `spend` and `max_budget` across all the user's personal keys. Polled in the
+ *   background at session start and 15 s after each agent run (LiteLLM records cost after the
+ *   response). When refused or answering 400/401/403/404/500, the route is not
+ *   asked again until `/litellm-budget`.
  * - key: `x-litellm-key-spend` / `x-litellm-key-max-budget`, which LiteLLM puts on every
  *   completion response. pi hands them over through `after_provider_response`.
  *
@@ -18,7 +20,11 @@ import { ENV_BASE_URL, PROVIDER_ID } from "./provider.ts";
 
 export const STATUS_KEY = "litellm-budget";
 /** Minimum delay between two automatic polls; the command always polls. */
-const POLL_INTERVAL_MS = 30_000;
+const POLL_INTERVAL_MS = 60_000;
+/** Wait after `agent_end` so LiteLLM has time to record the last turn's spend. */
+const AGENT_END_DELAY_MS = 15_000;
+/** Statuses that repeat on every call and should stop automatic polling until `/litellm-budget`. */
+const DENIED_STATUSES = new Set([400, 401, 403, 404, 500]);
 
 export interface Budget {
   spend: number;
@@ -45,10 +51,18 @@ export function parseKeyHeaders(headers: Record<string, string>): Budget | undef
   return { spend, max: toNumber(get("x-litellm-key-max-budget")) ?? null };
 }
 
-/** `GET /user/info` body: `{ user_info: { spend, max_budget } }`. */
+/**
+ * Parses `GET /v2/user/info` (`{ spend, max_budget }`) or `GET /user/info`
+ * (`{ user_info: { spend, max_budget } }`).
+ */
 export function parseUserInfo(body: unknown): Budget | undefined {
-  const info = (body as { user_info?: { spend?: unknown; max_budget?: unknown } } | undefined)
-    ?.user_info;
+  if (!body || typeof body !== "object") return undefined;
+  const record = body as {
+    spend?: unknown;
+    max_budget?: unknown;
+    user_info?: { spend?: unknown; max_budget?: unknown };
+  };
+  const info = record.user_info ?? record;
   const spend = toNumber(info?.spend);
   if (spend === undefined) return undefined;
   return { spend, max: toNumber(info?.max_budget) ?? null };
@@ -60,7 +74,10 @@ export function formatBudget(level: Level, { spend, max }: Budget): string {
   return max === null ? `${level} ${usd(spend)}` : `${level} ${usd(spend)}/${usd(max)}`;
 }
 
-/** "denied" means the key may not read this route (401/403/404); undefined is a transient failure. */
+/**
+ * Queries `/v2/user/info` first and falls back to `/user/info` on 404 (older proxies).
+ * "denied" means a non-transient refusal/error (400/401/403/404/500); undefined is transient.
+ */
 export async function fetchUserBudget(
   root: string,
   apiKey: string,
@@ -69,13 +86,18 @@ export async function fetchUserBudget(
   const fetchFn = options.fetch ?? fetch;
   const timeout = AbortSignal.timeout(10_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const init: RequestInit = {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+    signal,
+    redirect: "error",
+  };
   try {
-    const response = await fetchFn(`${root}/user/info`, {
-      headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
-      signal,
-      redirect: "error",
-    });
-    if ([401, 403, 404].includes(response.status)) return "denied";
+    let response = await fetchFn(`${root}/v2/user/info`, init);
+    // 404: proxy predates /v2. 403: the key's allowed_routes may list only the old path.
+    if (response.status === 404 || response.status === 403) {
+      response = await fetchFn(`${root}/user/info`, init);
+    }
+    if (DENIED_STATUSES.has(response.status)) return "denied";
     if (!response.ok) return undefined;
     return parseUserInfo(await response.json());
   } catch {
@@ -99,44 +121,80 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
   const levels: Partial<Record<Level, Budget>> = {};
   let budgetDenied = false;
   let lastPoll = 0;
+  let inFlight = false;
+  let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   // Proxy and key the values above belong to, to drop them after a /login elsewhere.
   let identity: string | undefined;
 
+  function clearPendingTimer(): void {
+    clearTimeout(pendingTimer);
+    pendingTimer = undefined;
+  }
+
   function render(ctx: ExtensionContext): void {
-    // The user budget is the one that matters when both are known.
+    // The user budget is the one that matters when both are known. It is kept on purpose
+    // after a transient poll failure (retried at the next poll); only "denied" drops it.
     const level: Level | undefined = levels.budget ? "budget" : levels.key ? "key" : undefined;
     ctx.ui.setStatus(STATUS_KEY, level && formatBudget(level, levels[level]!));
   }
 
   async function poll(ctx: ExtensionContext, force: boolean): Promise<void> {
-    if (!force && (budgetDenied || Date.now() - lastPoll < POLL_INTERVAL_MS)) return;
+    if (
+      !force &&
+      (!ctx.hasUI || inFlight || budgetDenied || Date.now() - lastPoll < POLL_INTERVAL_MS)
+    ) {
+      return;
+    }
+    clearPendingTimer();
+    // A forced poll may overlap an automatic one; only the call that raised the flag lowers it.
+    const owner = !inFlight;
+    inFlight = true;
     lastPoll = Date.now();
-    const auth = await getAuth(ctx).catch(() => undefined);
-    const current = auth && `${auth.root}\n${auth.apiKey}`;
-    if (current !== identity) {
-      delete levels.budget;
-      delete levels.key;
-      budgetDenied = false;
-      identity = current;
-    }
-    if (force) budgetDenied = false;
-    if (!auth) return render(ctx);
+    try {
+      const auth = await getAuth(ctx).catch(() => undefined);
+      const current = auth && `${auth.root}\n${auth.apiKey}`;
+      if (current !== identity) {
+        delete levels.budget;
+        delete levels.key;
+        budgetDenied = false;
+        identity = current;
+      }
+      if (force) budgetDenied = false;
+      if (!auth) return render(ctx);
 
-    const result = await fetchUserBudget(auth.root, auth.apiKey, { signal: ctx.signal });
-    if (result === "denied") {
-      budgetDenied = true;
-      delete levels.budget;
-    } else if (result) {
-      levels.budget = result;
+      const result = await fetchUserBudget(auth.root, auth.apiKey, { signal: ctx.signal });
+      if (result === "denied") {
+        budgetDenied = true;
+        delete levels.budget;
+      } else if (result) {
+        levels.budget = result;
+      }
+      render(ctx);
+    } finally {
+      if (owner) inFlight = false;
     }
-    render(ctx);
   }
 
-  pi.on("session_start", async (_event, ctx) => {
-    await poll(ctx, false);
+  // Fire-and-forget poll for lifecycle hooks: never awaited, so a slow proxy cannot stall pi,
+  // and errors (e.g. a stale ctx after the session was replaced) must not become unhandled
+  // rejections, which would crash the process.
+  function pollInBackground(ctx: ExtensionContext): void {
+    poll(ctx, false).catch(() => {});
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    pollInBackground(ctx);
   });
-  pi.on("agent_end", async (_event, ctx) => {
-    await poll(ctx, false);
+  pi.on("agent_end", (_event, ctx) => {
+    clearPendingTimer();
+    pendingTimer = setTimeout(() => {
+      pendingTimer = undefined;
+      pollInBackground(ctx);
+    }, AGENT_END_DELAY_MS);
+    pendingTimer.unref();
+  });
+  pi.on("session_shutdown", () => {
+    clearPendingTimer();
   });
   pi.on("after_provider_response", (event, ctx) => {
     const key = parseKeyHeaders(event.headers);

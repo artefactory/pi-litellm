@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fetchUserBudget, formatBudget, parseKeyHeaders, parseUserInfo } from "../src/budget.ts";
+import {
+  fetchUserBudget,
+  formatBudget,
+  parseKeyHeaders,
+  parseUserInfo,
+  registerBudget,
+} from "../src/budget.ts";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
@@ -36,7 +42,18 @@ describe("parseKeyHeaders", () => {
 });
 
 describe("parseUserInfo", () => {
-  it("reads spend and max_budget from user_info", () => {
+  it("reads spend and max_budget from /v2/user/info top-level fields", () => {
+    assert.deepEqual(parseUserInfo({ spend: 102.19, max_budget: 125 }), {
+      spend: 102.19,
+      max: 125,
+    });
+    assert.deepEqual(parseUserInfo({ spend: 3, max_budget: null }), {
+      spend: 3,
+      max: null,
+    });
+  });
+
+  it("reads spend and max_budget from /user/info user_info", () => {
     assert.deepEqual(parseUserInfo({ user_info: { spend: 241.95, max_budget: 250.01 } }), {
       spend: 241.95,
       max: 250.01,
@@ -55,30 +72,115 @@ describe("parseUserInfo", () => {
 });
 
 describe("fetchUserBudget", () => {
-  const run = (fetch: () => Promise<Response>) =>
+  const run = (fetch: (url: string) => Promise<Response>) =>
     fetchUserBudget("https://llm.example.com", "sk-test", { fetch });
 
-  it("calls /user/info with the key as Bearer", async () => {
-    let call: { url: string; auth: string } | undefined;
+  it("calls /v2/user/info first with the key as Bearer", async () => {
+    const calls: { url: string; auth: string }[] = [];
     const budget = await fetchUserBudget("https://llm.example.com", "sk-test", {
       fetch: async (url, init) => {
-        call = { url, auth: (init?.headers as Record<string, string>).Authorization };
-        return json({ user_info: { spend: 3.2, max_budget: 10 } });
+        calls.push({ url, auth: (init?.headers as Record<string, string>).Authorization });
+        return json({ spend: 3.2, max_budget: 10 });
       },
     });
     assert.deepEqual(budget, { spend: 3.2, max: 10 });
-    assert.deepEqual(call, { url: "https://llm.example.com/user/info", auth: "Bearer sk-test" });
+    assert.deepEqual(calls, [
+      { url: "https://llm.example.com/v2/user/info", auth: "Bearer sk-test" },
+    ]);
   });
 
-  it("reports denied for 401/403/404 and undefined for transient failures", async () => {
-    for (const status of [401, 403, 404])
+  it("falls back to /user/info when /v2/user/info returns 404", async () => {
+    const urls: string[] = [];
+    const budget = await run(async (url) => {
+      urls.push(url);
+      if (url.endsWith("/v2/user/info")) return json({}, 404);
+      return json({ user_info: { spend: 4.5, max_budget: 20 } });
+    });
+    assert.deepEqual(budget, { spend: 4.5, max: 20 });
+    assert.deepEqual(urls, [
+      "https://llm.example.com/v2/user/info",
+      "https://llm.example.com/user/info",
+    ]);
+  });
+
+  it("falls back to /user/info when /v2/user/info returns 403", async () => {
+    const budget = await run(async (url) =>
+      url.endsWith("/v2/user/info")
+        ? json({}, 403)
+        : json({ user_info: { spend: 1, max_budget: 2 } }),
+    );
+    assert.deepEqual(budget, { spend: 1, max: 2 });
+  });
+
+  it("reports denied for 400/401/403/404/500 and undefined for transient failures", async () => {
+    for (const status of [400, 401, 403, 404, 500])
       assert.equal(await run(async () => json({}, status)), "denied");
-    assert.equal(await run(async () => json({}, 500)), undefined);
+    assert.equal(await run(async () => json({}, 503)), undefined);
     assert.equal(
       await run(async () => {
         throw new Error("offline");
       }),
       undefined,
     );
+  });
+});
+
+describe("registerBudget", () => {
+  type Handler = (event: unknown, ctx: unknown) => unknown;
+
+  function setup(hasUI = true) {
+    const handlers = new Map<string, Handler>();
+    const statuses: (string | undefined)[] = [];
+    const pi = {
+      on: (name: string, handler: Handler) => handlers.set(name, handler),
+      registerCommand: () => {},
+    };
+    const ctx = {
+      hasUI,
+      signal: undefined,
+      ui: { setStatus: (_key: string, text?: string) => statuses.push(text) },
+    };
+    const auth = async () => ({ root: "https://llm.example.com", apiKey: "sk-test" });
+    registerBudget(pi as never, auth as never);
+    return { handlers, statuses, ctx };
+  }
+
+  it("polls once, 15 s after the last agent_end, and not at all without a UI", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let fetches = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      fetches++;
+      return json({ spend: 5, max_budget: 10 });
+    });
+    const { handlers, statuses, ctx } = setup();
+    handlers.get("agent_end")!({}, ctx);
+    handlers.get("agent_end")!({}, ctx);
+    t.mock.timers.tick(14_999);
+    assert.equal(fetches, 0);
+    t.mock.timers.tick(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 1);
+    assert.equal(statuses.at(-1), "budget $5.00/$10.00");
+
+    const headless = setup(false);
+    headless.handlers.get("agent_end")!({}, headless.ctx);
+    t.mock.timers.tick(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 1);
+  });
+
+  it("cancels the pending poll on session_shutdown", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let fetches = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      fetches++;
+      return json({ spend: 5, max_budget: 10 });
+    });
+    const { handlers, ctx } = setup();
+    handlers.get("agent_end")!({}, ctx);
+    handlers.get("session_shutdown")!({}, ctx);
+    t.mock.timers.tick(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 0);
   });
 });

@@ -82,9 +82,10 @@ key; the proxy's upstream credentials and budgets apply as for any other request
 
 The footer status `litellm-budget` shows what you spent this week against your weekly budget,
 as the Artefact AI portal does: `budget $241.95/$250.01`. It is your user's `spend` and
-`max_budget` from `GET /user/info` (all your personal keys together), the figures LiteLLM
-enforces; they reset at the proxy's `budget_reset_at`. It is read at session start and after
-each agent run, at most every 30 seconds. The amount is shown alone when there is no cap.
+`max_budget` from `GET /v2/user/info` (falling back to `/user/info` on older proxies; all your
+personal keys together), the figures LiteLLM enforces; they reset at the proxy's
+`budget_reset_at`. It is polled in the background at session start and 15 seconds after each
+agent run, at most every 60 seconds. The amount is shown alone when there is no cap.
 
 `/litellm-budget` reads it again now and lists what it knows, with the percentage used. Team
 and organization budgets are not read. The "Spend" panel of the LiteLLM UI's Home page is a
@@ -92,18 +93,20 @@ different figure: a rolling 7-day activity report that never resets to zero.
 
 ### Key permissions
 
-Many proxies restrict virtual keys with `allowed_routes`. A non-empty list is an allowlist: the
-key needs the LLM routes **and** `/user/info`, nothing more.
+Many proxies restrict virtual keys with `allowed_routes`. A non-empty list is an allowlist
+applied to every request, so the key needs the LLM routes **and** the user-info route. List both
+paths: `/v2/user/info` is tried first, and `/user/info` is used when the proxy lacks it or the
+key may not call the first.
 
 ```json
-"allowed_routes": ["llm_api_routes", "/user/info"]
+"allowed_routes": ["llm_api_routes", "/v2/user/info", "/user/info"]
 ```
 
-Set it when the key is created, or ask the proxy admin. `/key/info` is not needed. If
-`/user/info` is refused (401/403/404), the extension stops asking for it and falls back to the
-**key** budget, shown as `key $241.95/$250.01`. That one comes from the `x-litellm-key-spend`
-and `x-litellm-key-max-budget` headers LiteLLM adds to every completion response, so it needs
-no extra route but only appears after the first response of a session.
+`/key/info` is not needed. If both user info routes answer 400/401/403/404/500 (a proxy without a database
+answers 500 on every call), the extension stops asking for it until `/litellm-budget` and falls back
+to the **key** budget, shown as `key $241.95/$250.01`. That one comes from the
+`x-litellm-key-spend` and `x-litellm-key-max-budget` headers LiteLLM adds to every completion
+response, so it needs no extra route but only appears after the first response of a session.
 
 ## MCP tools (opt-in)
 
