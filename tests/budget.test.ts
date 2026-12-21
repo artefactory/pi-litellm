@@ -271,6 +271,32 @@ describe("registerBudget", () => {
     assert.equal(statuses.at(-1), "budget $5.00/$10.00");
   });
 
+  it("does not let an older poll for the same credential overwrite a newer forced poll", async (t) => {
+    const resolvers: Array<(response: Response) => void> = [];
+    t.mock.method(
+      globalThis,
+      "fetch",
+      () => new Promise<Response>((resolve) => resolvers.push(resolve)),
+    );
+    const { handlers, commands, statuses, ctx } = setup();
+
+    handlers.get("session_start")!({}, ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resolvers.length, 1);
+
+    const forced = commands.get("litellm-budget")!.handler("", ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resolvers.length, 2);
+
+    resolvers[1]!(json({ spend: 5, max_budget: 10 }));
+    await forced;
+    assert.equal(statuses.at(-1), "budget $5.00/$10.00");
+
+    resolvers[0]!(json({ spend: 1, max_budget: 10 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(statuses.at(-1), "budget $5.00/$10.00");
+  });
+
   it("defers the post-agent poll to the minimum interval instead of dropping it", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     let now = 1_000_000;

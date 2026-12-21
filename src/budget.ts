@@ -124,6 +124,8 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
   let lastPoll = 0;
   const activePolls = new Set<number>();
   let nextPollId = 0;
+  // Poll id whose result was last applied, so an older overlapping poll cannot overwrite it.
+  let latestApplied = 0;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   // Incremented on shutdown so a request still in flight cannot update the next session's UI.
   let generation = 0;
@@ -171,11 +173,15 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
 
       const result = await fetchUserBudget(auth.root, auth.apiKey, { signal: ctx.signal });
       if (started !== generation || current !== identity) return;
-      if (result === "denied") {
-        budgetDenied = true;
-        delete levels.budget;
-      } else if (result) {
-        levels.budget = result;
+      if (result === "denied" || result) {
+        if (id < latestApplied) return;
+        latestApplied = id;
+        if (result === "denied") {
+          budgetDenied = true;
+          delete levels.budget;
+        } else {
+          levels.budget = result;
+        }
       }
       render(ctx);
     } finally {
