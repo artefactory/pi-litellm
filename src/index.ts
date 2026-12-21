@@ -4,10 +4,12 @@
  *   /login litellm      store proxy URL + API key
  *   /model              pick any chat model the proxy exposes
  *   /litellm-refresh    re-discover models without logging in again
+ *   /litellm-budget     your budget (also in the footer)
  *   /mcp                the proxy's MCP tools, when enabled in settings (off by default)
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerBudget } from "./budget.ts";
 import { createMcpSync } from "./mcp.ts";
 import { createLiteLLMProvider, PROVIDER_ID } from "./provider.ts";
 
@@ -24,6 +26,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", async (_event, ctx) => {
     await mcp.sync(ctx);
   });
+
+  registerBudget(pi);
 
   pi.registerCommand("litellm-refresh", {
     description: "Re-discover models from the LiteLLM proxy",
