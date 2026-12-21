@@ -183,4 +183,30 @@ describe("registerBudget", () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(fetches, 0);
   });
+
+  it("defers the post-agent poll to the minimum interval instead of dropping it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let now = 1_000_000;
+    t.mock.method(Date, "now", () => now);
+    let fetches = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      fetches++;
+      return json({ spend: 5, max_budget: 10 });
+    });
+    const { handlers, ctx } = setup();
+    handlers.get("session_start")!({}, ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 1);
+
+    handlers.get("agent_end")!({}, ctx);
+    now += 15_000;
+    t.mock.timers.tick(15_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 1);
+
+    now += 45_000;
+    t.mock.timers.tick(45_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 2);
+  });
 });

@@ -121,8 +121,11 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
   const levels: Partial<Record<Level, Budget>> = {};
   let budgetDenied = false;
   let lastPoll = 0;
-  let inFlight = false;
+  const activePolls = new Set<number>();
+  let nextPollId = 0;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+  // Incremented on shutdown so a request still in flight cannot update the next session's UI.
+  let generation = 0;
   // Proxy and key the values above belong to, to drop them after a /login elsewhere.
   let identity: string | undefined;
 
@@ -141,17 +144,21 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
   async function poll(ctx: ExtensionContext, force: boolean): Promise<void> {
     if (
       !force &&
-      (!ctx.hasUI || inFlight || budgetDenied || Date.now() - lastPoll < POLL_INTERVAL_MS)
+      (!ctx.hasUI ||
+        activePolls.size > 0 ||
+        budgetDenied ||
+        Date.now() - lastPoll < POLL_INTERVAL_MS)
     ) {
       return;
     }
     clearPendingTimer();
-    // A forced poll may overlap an automatic one; only the call that raised the flag lowers it.
-    const owner = !inFlight;
-    inFlight = true;
+    const id = ++nextPollId;
+    activePolls.add(id);
+    const started = generation;
     lastPoll = Date.now();
     try {
       const auth = await getAuth(ctx).catch(() => undefined);
+      if (started !== generation) return;
       const current = auth && `${auth.root}\n${auth.apiKey}`;
       if (current !== identity) {
         delete levels.budget;
@@ -163,6 +170,7 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
       if (!auth) return render(ctx);
 
       const result = await fetchUserBudget(auth.root, auth.apiKey, { signal: ctx.signal });
+      if (started !== generation) return;
       if (result === "denied") {
         budgetDenied = true;
         delete levels.budget;
@@ -171,7 +179,7 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
       }
       render(ctx);
     } finally {
-      if (owner) inFlight = false;
+      activePolls.delete(id);
     }
   }
 
@@ -182,19 +190,44 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
     poll(ctx, false).catch(() => {});
   }
 
+  // Wait after agent_end for LiteLLM to record the turn, and wait out the minimum interval
+  // rather than dropping the update when the previous poll was recent.
+  function scheduleAgentPoll(ctx: ExtensionContext): void {
+    clearPendingTimer();
+    const due = Math.max(Date.now() + AGENT_END_DELAY_MS, lastPoll + POLL_INTERVAL_MS);
+    const arm = (delay: number): void => {
+      pendingTimer = setTimeout(
+        () => {
+          pendingTimer = undefined;
+          if (!ctx.hasUI || budgetDenied) return;
+          const wait = Math.max(
+            lastPoll + POLL_INTERVAL_MS - Date.now(),
+            activePolls.size > 0 ? 1_000 : 0,
+          );
+          if (wait > 0) {
+            arm(wait);
+            return;
+          }
+          pollInBackground(ctx);
+        },
+        Math.max(0, delay),
+      );
+      pendingTimer.unref();
+    };
+    arm(due - Date.now());
+  }
+
   pi.on("session_start", (_event, ctx) => {
     pollInBackground(ctx);
   });
   pi.on("agent_end", (_event, ctx) => {
-    clearPendingTimer();
-    pendingTimer = setTimeout(() => {
-      pendingTimer = undefined;
-      pollInBackground(ctx);
-    }, AGENT_END_DELAY_MS);
-    pendingTimer.unref();
+    scheduleAgentPoll(ctx);
   });
   pi.on("session_shutdown", () => {
     clearPendingTimer();
+    activePolls.clear();
+    lastPoll = 0;
+    generation++;
   });
   pi.on("after_provider_response", (event, ctx) => {
     const key = parseKeyHeaders(event.headers);
