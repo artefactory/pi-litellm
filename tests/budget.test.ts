@@ -128,7 +128,10 @@ describe("fetchUserBudget", () => {
 describe("registerBudget", () => {
   type Handler = (event: unknown, ctx: unknown) => unknown;
 
-  function setup(hasUI = true) {
+  function setup(
+    hasUI = true,
+    getAuth = async () => ({ root: "https://llm.example.com", apiKey: "sk-test" }),
+  ) {
     const handlers = new Map<string, Handler>();
     const statuses: (string | undefined)[] = [];
     const pi = {
@@ -140,8 +143,7 @@ describe("registerBudget", () => {
       signal: undefined,
       ui: { setStatus: (_key: string, text?: string) => statuses.push(text) },
     };
-    const auth = async () => ({ root: "https://llm.example.com", apiKey: "sk-test" });
-    registerBudget(pi as never, auth as never);
+    registerBudget(pi as never, getAuth as never);
     return { handlers, statuses, ctx };
   }
 
@@ -182,6 +184,54 @@ describe("registerBudget", () => {
     t.mock.timers.tick(60_000);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(fetches, 0);
+  });
+
+  it("clears a denied user-info route when the credential changes", async (t) => {
+    let apiKey = "sk-denied";
+    const urls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      urls.push(url);
+      if (apiKey === "sk-denied") return json({}, 403);
+      return json({ spend: 2, max_budget: 10 });
+    });
+    const { handlers, statuses, ctx } = setup(true, async () => ({
+      root: "https://llm.example.com",
+      apiKey,
+    }));
+    handlers.get("session_start")!({}, ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(statuses.at(-1), undefined);
+    assert.equal(urls.length, 2);
+
+    apiKey = "sk-allowed";
+    handlers.get("session_start")!({}, ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(statuses.at(-1), "budget $2.00/$10.00");
+    assert.equal(urls.at(-1), "https://llm.example.com/v2/user/info");
+  });
+
+  it("clears a denied route on agent_end after the credential changes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let now = 1_000_000;
+    t.mock.method(Date, "now", () => now);
+    let apiKey = "sk-denied";
+    t.mock.method(globalThis, "fetch", async () =>
+      apiKey === "sk-denied" ? json({}, 403) : json({ spend: 2, max_budget: 10 }),
+    );
+    const { handlers, statuses, ctx } = setup(true, async () => ({
+      root: "https://llm.example.com",
+      apiKey,
+    }));
+    handlers.get("session_start")!({}, ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(statuses.at(-1), undefined);
+
+    apiKey = "sk-allowed";
+    handlers.get("agent_end")!({}, ctx);
+    now += 60_000;
+    t.mock.timers.tick(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(statuses.at(-1), "budget $2.00/$10.00");
   });
 
   it("defers the post-agent poll to the minimum interval instead of dropping it", async (t) => {

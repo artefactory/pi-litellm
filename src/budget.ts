@@ -2,7 +2,7 @@
  * Budget display: the user's weekly spend against the user's budget, as the Artefact AI
  * portal shows it ("$241.95 of $250.01", reset every Monday).
  *
- * - budget: `GET <root>/v2/user/info` (falling back to `/user/info` on 404 for older proxies),
+ * - budget: `GET <root>/v2/user/info` (falling back to `/user/info` on 404 or 403),
  *   reading `spend` and `max_budget` across all the user's personal keys. Polled in the
  *   background at session start and 15 s after each agent run (LiteLLM records cost after the
  *   response). When refused or answering 400/401/403/404/500, the route is not
@@ -75,7 +75,8 @@ export function formatBudget(level: Level, { spend, max }: Budget): string {
 }
 
 /**
- * Queries `/v2/user/info` first and falls back to `/user/info` on 404 (older proxies).
+ * Queries `/v2/user/info` first and falls back to `/user/info` on 404 (older proxies) or 403
+ * (key only allowed the old route).
  * "denied" means a non-transient refusal/error (400/401/403/404/500); undefined is transient.
  */
 export async function fetchUserBudget(
@@ -142,30 +143,29 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
   }
 
   async function poll(ctx: ExtensionContext, force: boolean): Promise<void> {
-    if (
-      !force &&
-      (!ctx.hasUI ||
-        activePolls.size > 0 ||
-        budgetDenied ||
-        Date.now() - lastPoll < POLL_INTERVAL_MS)
-    ) {
-      return;
-    }
-    clearPendingTimer();
+    if (!force && (!ctx.hasUI || activePolls.size > 0)) return;
     const id = ++nextPollId;
     activePolls.add(id);
     const started = generation;
-    lastPoll = Date.now();
+    const startedAt = Date.now();
     try {
       const auth = await getAuth(ctx).catch(() => undefined);
       if (started !== generation) return;
       const current = auth && `${auth.root}\n${auth.apiKey}`;
-      if (current !== identity) {
+      const changed = current !== identity;
+      if (changed) {
         delete levels.budget;
         delete levels.key;
         budgetDenied = false;
         identity = current;
       }
+      // Check denial and throttling after the identity comparison so a `/login` with a key
+      // allowed to read user info clears a previous denial instead of being skipped forever.
+      if (!force && (budgetDenied || (!changed && startedAt - lastPoll < POLL_INTERVAL_MS))) {
+        return;
+      }
+      clearPendingTimer();
+      lastPoll = startedAt;
       if (force) budgetDenied = false;
       if (!auth) return render(ctx);
 
@@ -199,7 +199,7 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
       pendingTimer = setTimeout(
         () => {
           pendingTimer = undefined;
-          if (!ctx.hasUI || budgetDenied) return;
+          if (!ctx.hasUI) return;
           const wait = Math.max(
             lastPoll + POLL_INTERVAL_MS - Date.now(),
             activePolls.size > 0 ? 1_000 : 0,
