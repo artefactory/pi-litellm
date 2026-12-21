@@ -128,23 +128,29 @@ describe("fetchUserBudget", () => {
 describe("registerBudget", () => {
   type Handler = (event: unknown, ctx: unknown) => unknown;
 
+  type Command = { handler: (args: string, ctx: unknown) => unknown };
+
   function setup(
     hasUI = true,
     getAuth = async () => ({ root: "https://llm.example.com", apiKey: "sk-test" }),
   ) {
     const handlers = new Map<string, Handler>();
+    const commands = new Map<string, Command>();
     const statuses: (string | undefined)[] = [];
     const pi = {
       on: (name: string, handler: Handler) => handlers.set(name, handler),
-      registerCommand: () => {},
+      registerCommand: (name: string, handler: Command) => commands.set(name, handler),
     };
     const ctx = {
       hasUI,
       signal: undefined,
-      ui: { setStatus: (_key: string, text?: string) => statuses.push(text) },
+      ui: {
+        setStatus: (_key: string, text?: string) => statuses.push(text),
+        notify: () => {},
+      },
     };
     registerBudget(pi as never, getAuth as never);
-    return { handlers, statuses, ctx };
+    return { handlers, commands, statuses, ctx };
   }
 
   it("polls once, 15 s after the last agent_end, and not at all without a UI", async (t) => {
@@ -232,6 +238,37 @@ describe("registerBudget", () => {
     t.mock.timers.tick(60_000);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(statuses.at(-1), "budget $2.00/$10.00");
+  });
+
+  it("does not let an old credential's poll overwrite a newer one", async (t) => {
+    let apiKey = "sk-a";
+    const resolvers: Array<(response: Response) => void> = [];
+    t.mock.method(
+      globalThis,
+      "fetch",
+      () => new Promise<Response>((resolve) => resolvers.push(resolve)),
+    );
+    const { handlers, commands, statuses, ctx } = setup(true, async () => ({
+      root: "https://llm.example.com",
+      apiKey,
+    }));
+
+    handlers.get("session_start")!({}, ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resolvers.length, 1);
+
+    apiKey = "sk-b";
+    const forced = commands.get("litellm-budget")!.handler("", ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resolvers.length, 2);
+
+    resolvers[1]!(json({ spend: 5, max_budget: 10 }));
+    await forced;
+    assert.equal(statuses.at(-1), "budget $5.00/$10.00");
+
+    resolvers[0]!(json({ spend: 1, max_budget: 10 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(statuses.at(-1), "budget $5.00/$10.00");
   });
 
   it("defers the post-agent poll to the minimum interval instead of dropping it", async (t) => {

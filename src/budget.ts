@@ -6,7 +6,7 @@
  *   reading `spend` and `max_budget` across all the user's personal keys. Polled in the
  *   background at session start and 15 s after each agent run (LiteLLM records cost after the
  *   response). When refused or answering 400/401/403/404/500, the route is not
- *   asked again until `/litellm-budget`.
+ *   asked again until `/litellm-budget` or the credential changes.
  * - key: `x-litellm-key-spend` / `x-litellm-key-max-budget`, which LiteLLM puts on every
  *   completion response. pi hands them over through `after_provider_response`.
  *
@@ -23,7 +23,7 @@ export const STATUS_KEY = "litellm-budget";
 const POLL_INTERVAL_MS = 60_000;
 /** Wait after `agent_end` so LiteLLM has time to record the last turn's spend. */
 const AGENT_END_DELAY_MS = 15_000;
-/** Statuses that repeat on every call and should stop automatic polling until `/litellm-budget`. */
+/** Statuses that repeat on every call and should stop automatic polling until `/litellm-budget` or a credential change. */
 const DENIED_STATUSES = new Set([400, 401, 403, 404, 500]);
 
 export interface Budget {
@@ -170,7 +170,7 @@ export function registerBudget(pi: ExtensionAPI, getAuth = currentAuth): void {
       if (!auth) return render(ctx);
 
       const result = await fetchUserBudget(auth.root, auth.apiKey, { signal: ctx.signal });
-      if (started !== generation) return;
+      if (started !== generation || current !== identity) return;
       if (result === "denied") {
         budgetDenied = true;
         delete levels.budget;

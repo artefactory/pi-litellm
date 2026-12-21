@@ -82,8 +82,8 @@ key; the proxy's upstream credentials and budgets apply as for any other request
 
 The footer status `litellm-budget` shows what you spent this week against your weekly budget,
 as the Artefact AI portal does: `budget $241.95/$250.01`. It is your user's `spend` and
-`max_budget` from `GET /v2/user/info` (falling back to `/user/info` on older proxies; all your
-personal keys together), the figures LiteLLM enforces; they reset at the proxy's
+`max_budget` from `GET /v2/user/info` (falling back to `/user/info` on older proxies or when the
+key may only call that route; all your personal keys together), the figures LiteLLM enforces; they reset at the proxy's
 `budget_reset_at`. It is polled in the background at session start and 15 seconds after each
 agent run, at most every 60 seconds. The amount is shown alone when there is no cap.
 
@@ -103,7 +103,7 @@ key may not call the first.
 ```
 
 `/key/info` is not needed. If both user info routes answer 400/401/403/404/500 (a proxy without a database
-answers 500 on every call), the extension stops asking for it until `/litellm-budget` and falls back
+answers 500 on every call), the extension stops asking for it until `/litellm-budget` or the credential changes, and falls back
 to the **key** budget, shown as `key $241.95/$250.01`. That one comes from the
 `x-litellm-key-spend` and `x-litellm-key-max-budget` headers LiteLLM adds to every completion
 response, so it needs no extra route but only appears after the first response of a session.
